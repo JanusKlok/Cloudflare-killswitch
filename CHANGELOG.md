@@ -27,6 +27,7 @@ All notable changes to this project are documented here.  Format follows [Keep a
 
 ### Fixed
 
+- **"Usage checks are failing" now needs 3 consecutive failed ticks (~10 min).** Cloudflare's analytics API occasionally stalls a single dataset past every timeout, and one such tick out of 288 sent the daily alert. The start of a failure streak is stored in KV (`metric-failure-since`, one write) and cleared on the next fully successful tick (one delete); the alert now says how long checks have been failing. Still at most once per UTC day.
 - **Daily "Usage checks are failing" alerts with `TimeoutError` for every service.** The merged usage query regularly needed more than the 10 s per-attempt timeout, so all services failed together. GraphQL now gets 30 s, and a timeout falls back to per-service requests so one slow dataset fails only its own service.
 - **Restore no longer makes Workers public that never were.** The kill reads each script's `workers.dev` state first and records only exposed scripts with their `enabled` and `previews_enabled` values. The kill now also turns off preview URLs, and restore writes back exactly what was recorded. Killed states from 2.0.0 (bare script names) still restore as before.
 - README: `enableRecoveryWebhook` defaults to `false`, storage metrics are a current-size gauge (48 h lookback) rather than a monthly counter, the R2 Class A description was wrong, and a comparison with Cloudflare Spend Management was added.

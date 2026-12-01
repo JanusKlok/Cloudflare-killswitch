@@ -6,7 +6,12 @@ vi.mock('../src/actions/webhook.js', () => ({ sendWebhook: vi.fn() }));
 
 import { sendAlert } from '../src/actions/email.js';
 import { sendWebhook } from '../src/actions/webhook.js';
-import { sendAlerts, shouldAlertMetricFailure } from '../src/alerts.js';
+import {
+  clearMetricFailure,
+  recordMetricFailure,
+  sendAlerts,
+  shouldAlertMetricFailure,
+} from '../src/alerts.js';
 
 beforeEach(() => {
   vi.mocked(sendAlert).mockReset().mockResolvedValue(undefined);
@@ -61,5 +66,40 @@ describe('shouldAlertMetricFailure', () => {
 
     expect(await shouldAlertMetricFailure(env, new Date('2026-11-18T00:00:00Z'))).toBe(true);
     expect(put).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('recordMetricFailure / clearMetricFailure', () => {
+  const KEY = 'metric-failure-since';
+  beforeEach(async () => {
+    await env.KILL_SWITCH_STATE.delete(KEY);
+  });
+
+  it('keeps the first failure time and writes KV only when a streak starts', async () => {
+    const put = vi.spyOn(env.KILL_SWITCH_STATE, 'put');
+    const first = new Date('2026-11-17T08:00:00Z');
+    expect(await recordMetricFailure(env, first)).toEqual(first);
+    expect(await recordMetricFailure(env, new Date('2026-11-17T08:05:00Z'))).toEqual(first);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+
+  it('clearing ends the streak and deletes only when one exists', async () => {
+    const del = vi.spyOn(env.KILL_SWITCH_STATE, 'delete');
+    await clearMetricFailure(env);
+    expect(del).not.toHaveBeenCalled();
+
+    await recordMetricFailure(env, new Date('2026-11-17T08:00:00Z'));
+    await clearMetricFailure(env);
+    expect(del).toHaveBeenCalledTimes(1);
+    const later = new Date('2026-11-17T09:00:00Z');
+    expect(await recordMetricFailure(env, later)).toEqual(later);
+  });
+
+  it('restarts the streak from an unreadable or future value', async () => {
+    const now = new Date('2026-11-17T08:00:00Z');
+    await env.KILL_SWITCH_STATE.put(KEY, 'garbage');
+    expect(await recordMetricFailure(env, now)).toEqual(now);
+    await env.KILL_SWITCH_STATE.put(KEY, '2027-01-01T00:00:00.000Z');
+    expect(await recordMetricFailure(env, now)).toEqual(now);
   });
 });

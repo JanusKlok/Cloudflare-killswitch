@@ -29,7 +29,13 @@ import {
 } from './actions/block-workers.js';
 import { blockPages, resolvePageTargets, type PageTarget } from './actions/block-pages.js';
 import { disableR2PublicAccess, mergeR2Records, resolveR2Targets } from './actions/block-r2.js';
-import { sendAlerts, shouldAlertMetricFailure } from './alerts.js';
+import {
+  METRIC_FAILURE_GRACE_MS,
+  clearMetricFailure,
+  recordMetricFailure,
+  sendAlerts,
+  shouldAlertMetricFailure,
+} from './alerts.js';
 import { purgeR2 } from './actions/purge-r2.js';
 import { purgeD1 } from './actions/purge-d1.js';
 import type { PurgeResult } from './actions/purge-r2.js';
@@ -584,25 +590,37 @@ async function killedTick(
 }
 
 export async function runScheduled(env: Env, cfg: AppConfig): Promise<void> {
+  // Taken before the usage fetch, which can take minutes when GraphQL is slow,
+  // so streak lengths are measured between cron starts.
+  const tickStart = new Date();
   const state = await readState(env);
   // Fetched on killed ticks too: the auto-reset decision, escalation, purge and
   // the "block whatever appeared since" pass all need current usage.
   const evaluation = await evaluateUsage(env, cfg);
 
-  // At most one alert per UTC day: a GraphQL or token problem would otherwise
-  // leave the switch blind with nothing but log lines to show for it.
-  if (evaluation.moduleErrors.length > 0 && (await shouldAlertMetricFailure(env))) {
-    await notify(
-      env,
-      '[Kill Switch] Usage checks are failing',
-      [
-        'Some services could not be checked, so a breach there would go unnoticed.',
-        '',
-        ...evaluation.moduleErrors.map((e) => `  ${e}`),
-        '',
-        'This alert is sent at most once per UTC day.',
-      ].join('\n'),
-    );
+  // A GraphQL or token problem would otherwise leave the switch blind with
+  // nothing but log lines to show for it.  Cloudflare's analytics API stalls
+  // for single ticks now and then, so alert only on a streak of failed ticks,
+  // and at most once per UTC day.
+  if (evaluation.moduleErrors.length > 0) {
+    const since = await recordMetricFailure(env, tickStart);
+    const failingMs = tickStart.getTime() - since.getTime();
+    if (failingMs >= METRIC_FAILURE_GRACE_MS && (await shouldAlertMetricFailure(env, tickStart))) {
+      await notify(
+        env,
+        '[Kill Switch] Usage checks are failing',
+        [
+          `Usage checks have failed on every tick since ${since.toISOString()} (${Math.round(failingMs / 60_000)} min).`,
+          'Some services could not be checked, so a breach there would go unnoticed.',
+          '',
+          ...evaluation.moduleErrors.map((e) => `  ${e}`),
+          '',
+          'This alert is sent at most once per UTC day.',
+        ].join('\n'),
+      );
+    }
+  } else {
+    await clearMetricFailure(env);
   }
 
   if (state.status === 'killed') {

@@ -201,6 +201,7 @@ const recoveryEnv = { ...wenv, RESTORE_RATE_LIMITER: undefined } as unknown as E
 beforeEach(async () => {
   await writeActive(env);
   await env.KILL_SWITCH_STATE.delete(METRIC_ALERT_KEY);
+  await env.KILL_SWITCH_STATE.delete('metric-failure-since');
   world = newWorld();
   installWorld(world);
   putSpy = vi.spyOn(env.KILL_SWITCH_STATE, 'put');
@@ -214,6 +215,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   await writeActive(env);
   await env.KILL_SWITCH_STATE.delete(METRIC_ALERT_KEY);
+  await env.KILL_SWITCH_STATE.delete('metric-failure-since');
 });
 
 function publicAndPrivate() {
@@ -519,38 +521,62 @@ describe('alert wiring — webhook', () => {
 });
 
 describe('alert wiring — metric failures', () => {
-  it('alerts once per UTC day and writes the day key only once', async () => {
+  const SINCE_KEY = 'metric-failure-since';
+
+  async function failingTick(at: string): Promise<void> {
+    vi.setSystemTime(new Date(at));
+    await runScheduled(wenv, CFG);
+  }
+
+  it('alerts on the third consecutive failed tick, once per UTC day', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-03-10T08:00:00Z'));
     world.graphqlDown = true;
 
-    await runScheduled(wenv, CFG);
-
-    expect(world.webhooks).toHaveLength(1);
-    expect(world.webhooks[0]?.title).toContain('Usage checks are failing');
-    expect(await env.KILL_SWITCH_STATE.get(METRIC_ALERT_KEY)).toBe('2026-03-10');
+    await failingTick('2026-03-10T08:00:00Z');
+    await failingTick('2026-03-10T08:05:00Z');
+    expect(world.webhooks).toHaveLength(0);
+    expect(await env.KILL_SWITCH_STATE.get(SINCE_KEY)).toBe('2026-03-10T08:00:00.000Z');
     expect((await readState(env)).status).toBe('active'); // errors alone never kill
 
-    putSpy.mockClear();
-    vi.setSystemTime(new Date('2026-03-10T08:05:00Z'));
-    await runScheduled(wenv, CFG);
-
+    await failingTick('2026-03-10T08:10:00Z');
     expect(world.webhooks).toHaveLength(1);
-    expect(putSpy.mock.calls.filter(([key]) => key === METRIC_ALERT_KEY)).toHaveLength(0);
+    expect(world.webhooks[0]?.title).toContain('Usage checks are failing');
+    expect(world.webhooks[0]?.body).toContain('since 2026-03-10T08:00:00.000Z (10 min)');
+    expect(await env.KILL_SWITCH_STATE.get(METRIC_ALERT_KEY)).toBe('2026-03-10');
 
-    vi.setSystemTime(new Date('2026-03-11T08:00:00Z'));
-    await runScheduled(wenv, CFG);
+    putSpy.mockClear();
+    await failingTick('2026-03-10T08:15:00Z');
+    expect(world.webhooks).toHaveLength(1);
+    // The streak start is written once, not on every failed tick.
+    expect(
+      putSpy.mock.calls.filter(([key]) => key === METRIC_ALERT_KEY || key === SINCE_KEY),
+    ).toHaveLength(0);
+
+    await failingTick('2026-03-11T08:00:00Z');
     expect(world.webhooks).toHaveLength(2);
     expect(await env.KILL_SWITCH_STATE.get(METRIC_ALERT_KEY)).toBe('2026-03-11');
   });
 
+  it('a successful tick ends the streak, so isolated failures never alert', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    for (const minute of ['00', '05', '10', '15', '20', '25']) {
+      world.graphqlDown = minute !== '10' && minute !== '25';
+      await failingTick(`2026-03-10T08:${minute}:00Z`);
+    }
+
+    expect(world.webhooks).toHaveLength(0);
+    expect(await env.KILL_SWITCH_STATE.get(SINCE_KEY)).toBeNull();
+  });
+
   it('alerts on a killed tick too', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-03-10T08:00:00Z'));
     await putState(killedState({ resetWindow: 'cycle', purgedServices: [] }));
     world.graphqlDown = true;
 
-    await runScheduled(wenv, CFG);
+    await failingTick('2026-03-10T08:00:00Z');
+    await failingTick('2026-03-10T08:05:00Z');
+    await failingTick('2026-03-10T08:10:00Z');
 
     expect(world.webhooks.map((w) => w.title)).toEqual(['[Kill Switch] Usage checks are failing']);
   });
